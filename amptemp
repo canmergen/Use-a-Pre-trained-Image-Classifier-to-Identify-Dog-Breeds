@@ -1,4 +1,6 @@
 import re
+import math
+import sqlite3
 import time
 import pickle
 import warnings
@@ -46,6 +48,8 @@ from io import BytesIO
 #     NANVL(CAST(x AS DOUBLE), CAST(NULL AS DOUBLE)) AS x__N. Hesaplar bu kopyalarla yapılır (DECIMAL kolonlarda
 #     hassasiyet kaybı olmaz, sonuç Python'daki float64 ile aynı olur); tablonun kendi kolonları değişmeden çıkar.
 #   - Ondalıklı sabitler E0 ekiyle yazılır (Spark ondalıklı sabiti aksi halde DECIMAL okur).
+#   - RENK kolonu metin ("6-Koyu yeşil") ya da sayı olabilir: DSN'de rengi seçen kod, metnin baştaki sayısıdır
+#     (Spark: CAST(REGEXP_EXTRACT(CAST(RENK AS STRING), '^ *([0-9]+)', 1) AS INT)).
 # ==================================================================
 # AYARLAR
 # ==================================================================
@@ -56,6 +60,7 @@ SP_HAVUZ         = None          # None: 1.3'teki _HAVUZ_LISTESI (HAVUZ_KULLAN n
 SP_KLASORLER     = "HEPSI"       # "HEPSI": ARSIV dışındaki bütün model klasörleri; ya da liste, ör. ["6M_TAKIP_OOT202506"]
 SP_CIKTI_KLASORU = "/CANLI_SPARK_SQL"
 SP_HARIC         = {"ARSIV", "ARSIV_GUNCEL"}
+SP_HARIC_ICEREN  = ("_FROM120",)   # adında bunlardan biri geçen klasörler de alınmaz (büyük / küçük harf fark etmez)
 SP_WHERE         = None          # ör. "KK_URUN_FLG = 'KK'": yalnızca bu satırlar; None: bütün satırlar
 SP_VERI          = "df_raw"      # test için ham verinin bellekteki adı (yoksa df)
 SP_TEST          = True
@@ -112,7 +117,8 @@ class FeSqlCanli(FeSql):
         if not any((self.dsn_harita[k] or {}).get(desen) for k in self.dsn_harita):
             raise KeyError(f"{ad}: bu klasörün model paketlerinde '{desen}' desen tablosu yok")
         k = self.dsn_anahtar(desen)
-        rk = _fs_q(self.dsn_renk)
+        rk = self.ara("ARA_RENK_KODU", _SP_RENK_KODU_ISARET,
+                      f"{self.dsn_renk} kolonunun baştaki sayısı (ör. '6-Koyu yeşil' → 6; sayıysa kendisi)")
         dallar = []
         for kod in sorted(self.dsn_harita):
             h = (self.dsn_harita[kod] or {}).get(desen)
@@ -143,6 +149,21 @@ FeSqlCanli._KURALLAR = [(d, (FeSqlCanli._r_dsn_gomulu if getattr(fn, "__name__",
 # 2) SORGU (Spark ya da test için sqlite)
 # ==================================================================
 _SP_TIRNAK = re.compile(r'"((?:[^"]|"")+)"')
+# RENK metin ("6-Koyu yeşil") ya da sayı olabilir; renk kodu baştaki sayıdır. İfade motora göre yazılır.
+_SP_RENK_KODU_ISARET = "{{RENK_KODU}}"
+
+
+def _sp_renk_kodu_ifadesi(motor, renk="RENK"):
+    if motor == "spark":
+        return f"CAST(REGEXP_EXTRACT(CAST({renk} AS STRING), '^ *([0-9]+)', 1) AS INT)"
+    return f"CAST({renk} AS INTEGER)"      # sqlite metnin baştaki tam sayısını alır ('6-Koyu yeşil' → 6)
+
+
+def _sp_renk_kod(s):
+    """Python tarafı: RENK → renk kodu (metinse baştaki sayı)."""
+    if pd.api.types.is_numeric_dtype(s.dtype) and not pd.api.types.is_bool_dtype(s.dtype):
+        return pd.to_numeric(s, errors="coerce")
+    return pd.to_numeric(s.astype(str).str.extract(r"^\s*(\d+)", expand=False), errors="coerce")
 _SP_EK = "__N"     # hesapta kullanılan sayısal ham kolonun DOUBLE kopyasının eki
 
 
@@ -185,13 +206,14 @@ def _sp_sorgu(G, ciktilar, kaynak, cikti_kolonlari, sayisal, motor="spark", wher
                      | ({G.dsn_renk} if any(G.oge[a]["aile"] == "DSN" for a in hesap) else set()))
     if motor == "spark":
         kopya = {c: c + _SP_EK for c in ham_kul if c in sayisal}
-        ifade = lambda s: _sp_ifade(s, kopya)
+        ifade = lambda s: _sp_ifade(s.replace(_SP_RENK_KODU_ISARET, _sp_renk_kodu_ifadesi("spark", G.dsn_renk)), kopya)
         k0 = ["src.*"] + [f"NANVL(CAST({_sp_q(c)} AS DOUBLE), CAST(NULL AS DOUBLE)) AS {_sp_q(k)}"
                           for c, k in kopya.items()]
         q = _sp_q
     else:
         kopya = {}
-        ifade = lambda s: s.replace(" / ", " * 1.0 / ")
+        ifade = lambda s: s.replace(_SP_RENK_KODU_ISARET, _sp_renk_kodu_ifadesi("sqlite", G.dsn_renk)) \
+            .replace(" / ", " * 1.0 / ")
         k0 = ["src.*"]
         q = _fs_q
     en_ust = max([G.oge[a]["katman"] for a in hesap] or [0])
@@ -218,8 +240,9 @@ def _sp_cocuklar(yol):
 def _sp_klasorler():
     haric = {h.upper() for h in SP_HARIC}
     out = []
+    iceren = [str(x).upper() for x in (SP_HARIC_ICEREN or ())]
     for kl in sorted(c["name"] for c in _sp_cocuklar("/") if c.get("directory")):
-        if kl.upper() in haric:
+        if kl.upper() in haric or any(x in kl.upper() for x in iceren):
             continue
         adlar = {c["name"] for c in _sp_cocuklar("/" + kl) if not c.get("directory")}
         if any(f"renk_{kod}_{ad}_model.pkl" in adlar for kod, ad in _SP_RENKLER):
@@ -397,8 +420,37 @@ def _sp_spark_oturumu():
     return _SP_SPARK or None
 
 
-def _sp_sql_calistir(motor, sorgu, tablo):
-    """tablo: test girdisi (pandas). Sonuç pandas, SATIR_NO_TEST sırasıyla."""
+def _sp_sqlite_baglanti(uyari):
+    """Test için sqlite; Spark / Oracle'daki GREATEST, LEAST, SIGN, SQRT Python'la tanımlanır. Bir değerde hata
+    olursa sorgu durmaz: o değer boş döner ve uyari'ya yazılır (ör. SQRT(-1e-17): negatif sayının karekökü)."""
+    con = sqlite3.connect(":memory:")
+
+    def sayi(x):
+        return None if x is None else float(x)
+
+    def guvenli(ad, fn):
+        def g(*a):
+            try:
+                return fn(*a)
+            except Exception as e:
+                uyari[ad] = uyari.get(ad, 0) + 1
+                if uyari[ad] <= 3:
+                    uyari.setdefault("_ornek", []).append(f"{ad}{tuple(a)[:3]} → {type(e).__name__}")
+                return None
+        return g
+
+    con.create_function("GREATEST", -1, guvenli("GREATEST", lambda *a: None if any(x is None for x in a)
+                                                 else max(sayi(x) for x in a)))
+    con.create_function("LEAST", -1, guvenli("LEAST", lambda *a: None if any(x is None for x in a)
+                                             else min(sayi(x) for x in a)))
+    con.create_function("SIGN", 1, guvenli("SIGN", lambda x: None if x is None else (sayi(x) > 0) - (sayi(x) < 0)))
+    con.create_function("SQRT", 1, guvenli("SQRT", lambda x: None if x is None else math.sqrt(sayi(x))))
+    return con
+
+
+def _sp_sql_calistir(motor, sorgu, tablo, uyari=None):
+    """tablo: test girdisi (pandas). Sonuç pandas, SATIR_NO_TEST sırasıyla. uyari: sqlite fonksiyon uyarıları."""
+    uyari = {} if uyari is None else uyari
     if motor == "spark":
         from pyspark.sql.types import StructType, StructField, DoubleType, StringType
         spark = _sp_spark_oturumu()
@@ -410,7 +462,7 @@ def _sp_sql_calistir(motor, sorgu, tablo):
         sdf.createOrReplaceTempView("SP_TEST_KAYNAK")
         sonuc = spark.sql(sorgu).toPandas()
     else:
-        con = _sqlite_baglanti()
+        con = _sp_sqlite_baglanti(uyari)
         tablo.to_sql("SP_TEST_KAYNAK", con, index=False)
         sonuc = pd.read_sql_query(sorgu, con)
         con.close()
@@ -464,7 +516,7 @@ def _sp_dsn_python(anahtar, renk, harita, desen, alan):
 
 def _sp_ornek(veri):
     """Test örneği: her renkten SP_TEST_N müşteri (KK ürünü). Filtreye uyan satır yoksa filtre gevşetilir."""
-    renk = pd.to_numeric(veri["RENK"], errors="coerce") if "RENK" in veri.columns else pd.Series(np.nan, index=veri.index)
+    renk = _sp_renk_kod(veri["RENK"]) if "RENK" in veri.columns else pd.Series(np.nan, index=veri.index)
     kodlar = [k for k, _ in _SP_RENKLER]
     kk = (veri["KK_URUN_FLG"].astype(str).str.strip().str.upper() == "KK") if "KK_URUN_FLG" in veri.columns \
         else pd.Series(True, index=veri.index)
@@ -595,9 +647,10 @@ for _kl in _sp_klasor_listesi:
             _ttablo = _sp_test_tablosu(_ornek, _tkol, _say_t)
             _ttablo.insert(0, "SATIR_NO_TEST", np.arange(len(_ttablo), dtype="float64"))
             _tsorgu, _, _ = _sp_sorgu(_G, _uret, "SP_TEST_KAYNAK", list(_ttablo.columns), _say_t, _sp_motor)
-            _S = _sp_sql_calistir(_sp_motor, _tsorgu, _ttablo.reset_index(drop=True))
+            _uyari = {}
+            _S = _sp_sql_calistir(_sp_motor, _tsorgu, _ttablo.reset_index(drop=True), _uyari)
             _S.index = _ornek.index[_S["SATIR_NO_TEST"].to_numpy()]
-            _renk_o = pd.to_numeric(_ornek["RENK"], errors="coerce")
+            _renk_o = _sp_renk_kod(_ornek["RENK"])
             # a) Değişken
             for _f in _uret:
                 if _f in _dsn_f:
@@ -643,6 +696,10 @@ for _kl in _sp_klasor_listesi:
             _test_metin = (f"{_durum} ({_sp_motor}, {len(_ornek):,} müşteri; değişken {len(_uret) - len(_deg_farkli)}/"
                            f"{len(_uret)} aynı; skor: " + (", ".join(f"{k} {v}" for k, v in _say.items())
                                                             or "skorlanabilen model yok") + ")")
+            if any(k != "_ornek" for k in _uyari):
+                _sp_log(f"   ℹ {_kl}: sqlite test fonksiyonlarında boş dönen değer: "
+                        + ", ".join(f"{k} {v} kez" for k, v in _uyari.items() if k != "_ornek")
+                        + f" | örnek: {_uyari.get('_ornek', [])[:3]} (Python'daki karşılığı da NaN ise değişken testi AYNI kalır)")
         except Exception as e:
             _test_metin = f"TEST ÇALIŞMADI ({type(e).__name__}: {str(e)[:300]})"
 
