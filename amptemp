@@ -1,24 +1,699 @@
+import re
+import time
+import pickle
+import warnings
+import numpy as np
+import pandas as pd
 import dataiku
+from io import BytesIO
 
-KLASOR_ADI = "TKANAL_DOSYALAR"   # İstediğin adı ver
-ZONE_ID = "ZcOTtRJ"              # Adres çubuğundaki zoneId
+# ==================================================================
+# 26) CANLI SPARK SQL: HAVUZ DEĞİŞKENLERİNİ YALNIZCA SQL İLE ÜRETME
+# ------------------------------------------------------------------
+# SORU: RENK_MDL_ALL_INP_2'yi alıp yalnızca Spark SQL ile, havuz listesindeki (1.3 _HAVUZ_LISTESI) değişkenleri
+# tablonun yanına ekleyen yeni bir dataset üretebilir miyim? (Python, CSV, yardımcı tablo yok.)
+#
+# ÇIKTI: GOC_MODEL_RESULTS/CANLI_SPARK_SQL/renk_mdl_havuz_spark.sql
+#   SELECT: RENK_MDL_ALL_INP_2'nin bütün kolonları (adı, sırası ve tipi değişmeden) + havuzdaki üretilen değişkenler.
+#   - Havuzda olup tabloda zaten bulunan ham kolonlar (ör. SM_MUSTERI_YAS, MMS_LM) tekrar yazılmaz; tabloda aynen var.
+#   - Yalnızca havuz değişkenlerinin ihtiyaç duyduğu ara kolonlar hesaplanır; çıktıya girmezler.
+#   - DSN_* (desen kodlaması) değerleri bir model klasörünün paketlerinden okunup sorguya sabit olarak gömülür
+#     (SP_DSN_KLASOR); satırın RENK kolonu hangi rengin değerinin geleceğini seçer. Bu değerler her modelin kendi
+#     train verisinden öğrenildiği için klasörden klasöre biraz değişebilir: canlıya çıkan model hangi klasördeyse
+#     SP_DSN_KLASOR o olmalı. Klasörler arasındaki en büyük fark log'da yazılır.
+#   Dataiku'da: girdi RENK_MDL_ALL_INP_2, çıktı yeni bir dataset olan bir Spark SQL recipe açıp dosyanın içeriğini
+#   yapıştırın. FROM'daki ad recipe'nin girdi listesinde görünen tablo adıyla aynı olmalı (farklıysa
+#   SP_KAYNAK_TABLO'yu değiştirip hücreyi yeniden çalıştırın). Sorgu sonunda ; yoktur.
+#
+# TEST (SP_TEST = True): her renkten SP_TEST_N müşteri (KK ürünü) örneklenir.
+#   a) Değişken: Python'daki feature_engineering (+ desen tabloları) ile SQL'in ürettiği her havuz değişkeni.
+#   b) Skor: havuzdaki değişkenlerle kurulmuş her renk modeli (bütün model klasörleri) için, modele girdiyi SQL
+#      çıktısından kurup skorlar; eğitimdeki yolla (Python) üretilen skorla karşılaştırır. DSN kullanan modeller
+#      yalnızca SP_DSN_KLASOR'da skorlanır (başka klasörün desen değerleri farklı olabilir).
+#   Motor: pyspark açılabiliyorsa yerel Spark, açılamıyorsa sqlite (aynı sorgunun Spark'a özgü olmayan hali).
+#   Sonuç: AYNI | KÜÇÜK FARK (değişkenler göreli 2e-6 içinde, skor farkı SP_SKOR_KUCUK_TOL'dan küçük) | FARKLI.
+#   KÜÇÜK FARK'ın nedeni ondalık hesap sırasıdır: Python'da float gürültüsüyle 1e-18 çıkan bir eğim SQL'de tam 0
+#   çıkabilir ve model o noktada bölünüyorsa birkaç müşterinin skoru çok az değişir.
+#
+# BU HÜCREDEN ÖNCE ÇALIŞMIŞ OLMALI
+#   - 1.3 (havuz listesi), ham veri (df_raw ya da df), feature engineering hücresi (feature_engineering,
+#     _fe_ayarlar, COLOR_MAP), 17 (SQL kural motoru FeSql ve yardımcıları o hücrede tanımlı).
+#
+# SPARK'A UYARLAMA (17'nin Oracle sorgusundan farkları)
+#   - Kimlik tırnağı " yerine ` (ör. `PredCs`).
+#   - Hesapta kullanılan sayısal ham kolonların K0'da DOUBLE kopyası alınır ve NaN boş sayılır:
+#     NANVL(CAST(x AS DOUBLE), CAST(NULL AS DOUBLE)) AS x__N. Hesaplar bu kopyalarla yapılır (DECIMAL kolonlarda
+#     hassasiyet kaybı olmaz, sonuç Python'daki float64 ile aynı olur); tablonun kendi kolonları değişmeden çıkar.
+#   - Ondalıklı sabitler E0 ekiyle yazılır (Spark ondalıklı sabiti aksi halde DECIMAL okur).
+# ==================================================================
 
-client = dataiku.api_client()
-project = client.get_default_project()
+# ==================================================================
+# AYARLAR
+# ==================================================================
+MAIN_FOLDER      = "GOC_MODEL_RESULTS"
+SP_KAYNAK_TABLO  = "RENK_MDL_ALL_INP_2"                            # Spark SQL recipe'deki girdi tablosunun adı
+SP_DATASET       = "KIAILAYDABETULAKISSANDBOX.RENK_MDL_ALL_INP_2"  # kolon listesi / tipleri bu dataset'in şemasından
+SP_HAVUZ         = None          # None: 1.3'teki _HAVUZ_LISTESI (HAVUZ_KULLAN ne olursa olsun); ya da ad listesi
+SP_DSN_KLASOR    = None          # DSN değerlerinin alınacağı model klasörü; None: ARSIV dışındaki ilk klasör
+SP_CIKTI_DOSYASI = "/CANLI_SPARK_SQL/renk_mdl_havuz_spark.sql"
+SP_HARIC         = {"ARSIV", "ARSIV_GUNCEL"}
+SP_WHERE         = None          # ör. "KK_URUN_FLG = 'KK'": yalnızca bu satırlar; None: bütün satırlar
+SP_VERI          = "df_raw"      # test için ham verinin bellekteki adı (yoksa df)
+SP_TEST          = True
+SP_TEST_N        = 2000          # renk başına test müşterisi
+SP_TEST_MOTOR    = "OTOMATIK"    # "OTOMATIK": Spark açılırsa Spark, yoksa sqlite | "SPARK" | "SQLITE"
+SP_FEATURE_RTOL  = 2e-6          # değişken karşılaştırmasında göreli tolerans
+SP_SKOR_TOL      = 1e-9          # bu farkın altındaki skor "aynı"
+SP_SKOR_KUCUK_TOL = 1e-3         # bunun altındaki skor farkı "küçük fark" (ondalık hesap sırası)
+SP_SATIR_GENISLIK = 180
 
-# Projede zaten kullanılan bir klasörün bağlantısını al, aynısını kullan
-mevcut = project.list_managed_folders()
-if mevcut:
-    baglanti = mevcut[0]["params"]["connection"]
+mf = dataiku.Folder(MAIN_FOLDER)
+_SP_T0 = time.time()
+
+
+def _sp_log(m):
+    dk, sn = divmod(int(time.time() - _SP_T0), 60)
+    print(f"[{dk:02d}:{sn:02d}] {m}", flush=True)
+
+
+for _gerek in ("FeSql", "_fs_q", "_sql_satirla", "_sqlite_baglanti", "_FS_KIMLIK", "feature_engineering",
+               "_fe_ayarlar", "COLOR_MAP"):
+    if _gerek not in globals():
+        raise RuntimeError(f"{_gerek} bellekte yok: önce feature engineering hücresini ve 17'yi çalıştırın.")
+
+_SP_RENKLER = sorted((int(k), str(v)) for k, v in COLOR_MAP.items() if str(v).upper() != "INAKTIF")
+
+
+# ==================================================================
+# 1) SQL KURAL MOTORU: DSN gömülü (tablo yok)
+# ==================================================================
+def _sp_double(v):
+    """Spark'ta DOUBLE okunan sabit (ondalıklı sabit E0 olmadan DECIMAL olur); sqlite'ta da geçerli."""
+    v = float(v)
+    if not np.isfinite(v):
+        return "NULL"
+    s = repr(v)
+    return s if ("e" in s or "E" in s) else s + "E0"
+
+
+def _sp_metin(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+class FeSqlCanli(FeSql):
+    """FeSql ile aynı kurallar; DSN_* değerleri tablodan değil, verilen haritalardan CASE olarak gömülür.
+    dsn_harita: {renk_kod: paket['desen_kodlama']['haritalar']}"""
+
+    def __init__(self, ham, color_map, ayar, uretilen=(), dsn_harita=None, dsn_renk="RENK"):
+        super().__init__(ham, color_map, ayar, uretilen=uretilen, dsn_renk=dsn_renk)
+        self.dsn_harita = dict(dsn_harita or {})
+
+    def _r_dsn_gomulu(self, m, ad):
+        desen, tur = m.group(1), m.group(2)
+        if not any((self.dsn_harita[k] or {}).get(desen) for k in self.dsn_harita):
+            raise KeyError(f"{ad}: SP_DSN_KLASOR paketlerinde '{desen}' desen tablosu yok")
+        k = self.dsn_anahtar(desen)
+        rk = _fs_q(self.dsn_renk)
+        dallar = []
+        for kod in sorted(self.dsn_harita):
+            h = (self.dsn_harita[kod] or {}).get(desen)
+            if not h:
+                continue
+            if tur == "KOT_ORAN":
+                dolgu = float(h["nadir_oran"])
+                ciftler = [(a, float(v)) for a, v in h["oran"].items() if float(v) != dolgu]
+            else:
+                dolgu = 0.0
+                ciftler = [(a, float(v)) for a, v in h["pay"].items() if float(v) != 0.0]
+            ic = (f"CASE {k} " + " ".join(f"WHEN {_sp_metin(a)} THEN {_sp_double(v)}" for a, v in sorted(ciftler))
+                  + f" ELSE {_sp_double(dolgu)} END") if ciftler else _sp_double(dolgu)
+            dallar.append(f"WHEN {rk} = {int(kod)} THEN {ic}")
+        sql = "CASE " + " ".join(dallar) + " END"
+        alan = "oran" if tur == "KOT_ORAN" else "pay"
+        py = (f'desen_kodlama["haritalar"]["{desen}"]["{alan}"].get(anahtar, '
+              f'{"nadir_oran" if tur == "KOT_ORAN" else "0"}); satırın RENK değerindeki rengin modeli')
+        return sql, "DSN", py, "_desen_kodla (pipeline), değerler sorguya gömülü"
+
+
+# Kurallar FeSql ile aynı; yalnızca DSN kuralı tablo yerine gömülü değer üretir
+FeSqlCanli._KURALLAR = [(d, (FeSqlCanli._r_dsn_gomulu if getattr(fn, "__name__", "") == "_r_dsn" else fn))
+                        for d, fn in FeSql._KURALLAR]
+
+
+# ==================================================================
+# 2) SORGU (Spark ya da test için sqlite)
+# ==================================================================
+_SP_TIRNAK = re.compile(r'"((?:[^"]|"")+)"')
+_SP_EK = "__N"     # hesapta kullanılan sayısal ham kolonun DOUBLE kopyasının eki
+
+
+def _sp_q(ad):
+    return ad if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ad) else "`" + ad.replace("`", "``") + "`"
+
+
+def _sp_ifade(sql, kopya):
+    """İfadedeki ham kolon adlarını DOUBLE kopyalarıyla değiştirir (kopya: {ad: kopya_adı}) ve Oracle kimlik
+    tırnağını (") Spark'ınkine (`) çevirir. Metin sabitleri tek tırnaklıdır; içlerinde kolon adı geçmez."""
+    def degistir(m):
+        t = m.group(0)
+        ad = t[1:-1].replace('""', '"') if t.startswith('"') else t
+        if ad in kopya:
+            return _sp_q(kopya[ad])
+        return _sp_q(ad) if t.startswith('"') else t
+    return _FS_KIMLIK.sub(degistir, sql)
+
+
+def _sp_sorgu(G, ciktilar, kaynak, cikti_kolonlari, sayisal, motor="spark", where=None):
+    """cikti_kolonlari: tablonun çıktıya aynen giden kolonları (sırasıyla); ciktilar: üretilen havuz değişkenleri.
+    K0 = tablonun bütün kolonları + hesapta kullanılan sayısal ham kolonların DOUBLE kopyası (Spark).
+    motor='sqlite': test için; kopya yok, bölme ondalıklı (sqlite tam sayı bölmesi yapmasın diye)."""
+    for c in ciktilar:
+        if c not in G.oge:
+            G.uret(c)
+    for o in G.oge.values():
+        o.pop("katman", None)
+    gerek, yigin = set(), [c for c in ciktilar if G.oge[c]["tur"] != "ham"]
+    while yigin:
+        a = yigin.pop()
+        if a in gerek:
+            continue
+        gerek.add(a)
+        yigin += [b for b in G.bagimliliklar(a) if b in G.oge and G.oge[b]["tur"] != "ham"]
+    hesap = [a for a in G.oge if a in gerek]
+    for a in hesap:
+        G.katman(a)
+    ham_kul = sorted({b for a in hesap for b in G.bagimliliklar(a) if b in G.ham}
+                     | ({G.dsn_renk} if any(G.oge[a]["aile"] == "DSN" for a in hesap) else set()))
+    if motor == "spark":
+        kopya = {c: c + _SP_EK for c in ham_kul if c in sayisal}
+        ifade = lambda s: _sp_ifade(s, kopya)
+        k0 = ["src.*"] + [f"NANVL(CAST({_sp_q(c)} AS DOUBLE), CAST(NULL AS DOUBLE)) AS {_sp_q(k)}"
+                          for c, k in kopya.items()]
+        q = _sp_q
+    else:
+        kopya = {}
+        ifade = lambda s: s.replace(" / ", " * 1.0 / ")
+        k0 = ["src.*"]
+        q = _fs_q
+    en_ust = max([G.oge[a]["katman"] for a in hesap] or [0])
+    satir = [f"  K0 AS (SELECT {', '.join(k0)} FROM {kaynak} src" + (f" WHERE {where}" if where else "") + ")"]
+    for k in range(1, en_ust + 1):
+        yeni = [a for a in hesap if G.oge[a]["katman"] == k]
+        sec = ",\n    ".join(f"{ifade(G.oge[a]['sql'])} AS {q(a)}" for a in yeni)
+        satir.append(f"  K{k} AS (SELECT K{k - 1}.*,\n    {sec}\n  FROM K{k - 1})")
+    secim = ",\n  ".join([", ".join(q(c) for c in cikti_kolonlari), ", ".join(q(c) for c in ciktilar)])
+    sorgu = "WITH\n" + ",\n".join(satir) + f"\nSELECT\n  {secim}\nFROM K{en_ust}"
+    for o in G.oge.values():
+        o.pop("katman", None)
+    return sorgu, ham_kul, kopya
+
+
+# ==================================================================
+# 3) MODEL PAKETLERİ, KLASÖRLER, TABLO ŞEMASI
+# ==================================================================
+def _sp_cocuklar(yol):
+    det = mf.get_path_details(yol) or {}
+    return det.get("children") or []
+
+
+def _sp_klasorler():
+    haric = {h.upper() for h in SP_HARIC}
+    out = []
+    for kl in sorted(c["name"] for c in _sp_cocuklar("/") if c.get("directory")):
+        if kl.upper() in haric:
+            continue
+        adlar = {c["name"] for c in _sp_cocuklar("/" + kl) if not c.get("directory")}
+        if any(f"renk_{kod}_{ad}_model.pkl" in adlar for kod, ad in _SP_RENKLER):
+            out.append(kl)
+    return out
+
+
+def _sp_paket(kl, kod, ad):
+    yol = f"/{kl}/renk_{kod}_{ad}_model.pkl"
+    try:
+        with mf.get_download_stream(yol) as s:
+            ham = s.read()
+    except Exception:
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        paket = pickle.loads(ham)
+    if not isinstance(paket, dict) or not {"model", "features", "required_raw_features"} <= set(paket):
+        return None
+    return paket
+
+
+def _sp_sema(veri):
+    """Tablonun kolonları (sırasıyla) ve sayısal olanlar. Önce Dataiku şeması, olmazsa bellekteki veri."""
+    try:
+        sema = dataiku.Dataset(SP_DATASET).read_schema()
+        kol = [c["name"] for c in sema]
+        say = {c["name"] for c in sema if str(c.get("type", "")).lower() in
+               ("tinyint", "smallint", "int", "bigint", "float", "double", "decimal")}
+        return kol, say, f"Dataiku şeması ({SP_DATASET})"
+    except Exception as e:
+        if veri is None:
+            raise RuntimeError(f"Tablo şeması okunamadı ({type(e).__name__}) ve ham veri bellekte yok.")
+        say = {c for c in veri.columns if pd.api.types.is_numeric_dtype(veri[c].dtype)
+               and not pd.api.types.is_bool_dtype(veri[c].dtype)}
+        for c in veri.columns:
+            if c not in say and veri[c].dtype == object:
+                o = veri[c].dropna().head(20000)
+                if len(o) and pd.to_numeric(o, errors="coerce").notna().mean() >= 0.99:
+                    say.add(c)
+        _sp_log(f"⚠ Dataiku şeması okunamadı ({type(e).__name__}: {str(e)[:100]}); kolon listesi bellekteki veriden "
+                "alındı. Bellekteki veride notebook'ta eklenmiş kolon varsa sorgu Spark'ta hata verir; "
+                "SP_DATASET'i kontrol edin.")
+        return list(veri.columns), say, "bellekteki veri"
+
+
+# ==================================================================
+# 4) TEST: Python (eğitimle aynı yol) ile SQL'in ürettiği değişken ve skor
+# ==================================================================
+def _sp_kat_metin(s):
+    """Kategori değerini metne çevirir; 1 ve 1.0 aynı metin ('1') olur (pipeline'daki _kat_metin)."""
+    if pd.api.types.is_numeric_dtype(s.dtype) and not pd.api.types.is_bool_dtype(s.dtype):
+        v = pd.to_numeric(s, errors="coerce").astype("float64")
+        out = v.astype("string")
+        tam = v.notna() & np.isfinite(v) & (v == np.round(v)) & (v.abs() < 2 ** 53)
+        out[tam] = v[tam].astype("int64").astype("string")
+        return out
+    return s.astype("string")
+
+
+_SP_AYLAR = ["LM"] + [f"L{i}M" for i in range(2, 13)]
+
+
+def _sp_num(frame, c):
+    if c not in frame.columns:
+        return np.full(len(frame), np.nan)
+    return pd.to_numeric(frame[c], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
+
+
+def _sp_bin(v, sinirlar, etiketler):
+    out = np.full(len(v), "X", dtype=object)
+    ok = np.isfinite(v)
+    out[ok] = np.asarray(etiketler, dtype=object)[np.digitize(v[ok], sinirlar)]
+    return out
+
+
+def _sp_birlestir(parcalar):
+    res = parcalar[0].astype(str)
+    for p in parcalar[1:]:
+        res = np.char.add(np.char.add(res, "|"), p.astype(str))
+    return res
+
+
+def _sp_desen_anahtarlari(frame):
+    """Pipeline'daki _desen_anahtarlari (kaydir=0) ile aynı: SQL'den bağımsız Python karşılığı."""
+    aylar = _SP_AYLAR[:6]
+    aktif = [k for k, v in COLOR_MAP.items() if str(v).upper() != "INAKTIF"]
+    R = np.column_stack([_sp_num(frame, f"RENK_{m}") for m in aylar])
+    Rk = np.where(np.isin(R, aktif) | (R == 0), R, np.nan)
+    renk_str = np.where(np.isfinite(Rk), np.nan_to_num(Rk).astype(int).astype(str), "X")
+    anahtar = {"RENK3": _sp_birlestir([renk_str[:, j] for j in range(3)])}
+    Ra = np.where(np.isin(R, aktif), R, np.nan)
+    hareket = []
+    for j in range(5):
+        a, b = Ra[:, j], Ra[:, j + 1]
+        ok = np.isfinite(a) & np.isfinite(b)
+        hareket.append(np.where(ok, np.where(a < b, "-", np.where(a > b, "+", "0")), "X"))
+    anahtar["RENK_HAREKET5"] = _sp_birlestir(hareket)
+    U = []
+    for m in aylar[:3]:
+        lim, rsk = _sp_num(frame, f"KK_LIMIT_{m}"), _sp_num(frame, f"KK_RISK_{m}")
+        ok = np.isfinite(lim) & np.isfinite(rsk) & (lim > 0)
+        U.append(np.where(ok, rsk / np.where(ok, lim, 1.0), np.nan))
+    kku = [_sp_bin(u, [0.3, 0.8, 0.9], ["a", "b", "c", "d"]) for u in U]
+    odm = [_sp_bin(_sp_num(frame, f"KK_ODEME_ORANI_{m}"), [20, 100], ["a", "b", "c"]) for m in aylar[:3]]
+    anahtar["KKU3"] = _sp_birlestir(kku)
+    anahtar["ODM3"] = _sp_birlestir(odm)
+    anahtar["RENK_KKU_ODM_LM"] = _sp_birlestir([renk_str[:, 0], kku[0], odm[0]])
+    return {k: pd.Series(v, index=frame.index) for k, v in anahtar.items()}
+
+
+def _sp_model_girdisi(kaynak, paket):
+    """kaynak: feature'ların ham hali (Python FE çıktısı ya da SQL çıktısı) → modelin gördüğü tablo."""
+    schema = paket.get("preprocess_schema") or {}
+    kat = schema.get("categorical", {}) or {}
+    out = {}
+    for c in paket["features"]:
+        s = kaynak[c]
+        if c in kat:
+            out[c] = _sp_kat_metin(s).astype(pd.CategoricalDtype(categories=kat[c]))
+        else:
+            out[c] = pd.to_numeric(s, errors="coerce").astype("float64")
+    return pd.DataFrame(out, index=kaynak.index)[list(paket["features"])]
+
+
+def _sp_python(X, paket):
+    """Eğitimle aynı yol: ham kolonlar → feature_engineering → (FE ham kolonu değiştirdiyse o hali) → DSN."""
+    raw = list(paket["required_raw_features"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        eng, _ = feature_engineering(X[raw].copy())
+    frame = X[raw].copy()
+    for c in raw:
+        if c in eng.columns and not eng[c].equals(X[c]):
+            frame[c] = eng[c]
+    yeni = [c for c in paket.get("engineered_features", []) if c in eng.columns and c not in raw]
+    frame = pd.concat([frame, eng[yeni]], axis=1)
+    desen = paket.get("desen_kodlama") or {}
+    ds = desen.get("kolonlar", {}) or {}
+    if any(c in ds for c in paket["features"]):
+        anahtar = _sp_desen_anahtarlari(frame)
+        for c in paket["features"]:
+            if c in ds:
+                d_ad, tur = ds[c]
+                dolgu = desen["haritalar"][d_ad]["nadir_oran"] if tur == "oran" else 0.0
+                frame[c] = anahtar[d_ad].map(desen["haritalar"][d_ad][tur]).fillna(dolgu).astype("float64")
+    eksik = [c for c in paket["features"] if c not in frame.columns]
+    if eksik:
+        raise KeyError(f"Python'da üretilemeyen feature: {eksik[:10]}")
+    return frame[list(paket["features"])]
+
+
+_SP_SPARK = None
+
+
+def _sp_spark_oturumu():
+    """Yerel Spark oturumu (yalnızca test için). Açılamazsa None."""
+    global _SP_SPARK
+    if _SP_SPARK is not None:
+        return _SP_SPARK or None
+    try:
+        from pyspark.sql import SparkSession
+        _SP_SPARK = (SparkSession.builder.master("local[2]").appName("renk_goc_spark_sql_test")
+                     .config("spark.ui.enabled", "false").config("spark.sql.shuffle.partitions", "4")
+                     .getOrCreate())
+    except Exception as e:
+        _sp_log(f"   Spark oturumu açılamadı ({type(e).__name__}: {str(e)[:120]}); test sqlite ile yapılacak")
+        _SP_SPARK = False
+    return _SP_SPARK or None
+
+
+def _sp_sql_calistir(motor, sorgu, tablo):
+    """tablo: test girdisi (pandas). Sonuç pandas, SATIR_NO_TEST sırasıyla."""
+    if motor == "spark":
+        from pyspark.sql.types import StructType, StructField, DoubleType, StringType
+        spark = _sp_spark_oturumu()
+        sema = StructType([StructField(c, DoubleType() if tablo[c].dtype.kind in "fiu" else StringType(), True)
+                           for c in tablo.columns])
+        # NaN olduğu gibi gider (Spark'ta NaN, boş değil): K0'daki NANVL'in NaN'ı boşa çevirdiği de test edilir
+        satirlar = list(tablo.astype(object).itertuples(index=False, name=None))
+        sdf = spark.createDataFrame(satirlar, schema=sema)
+        sdf.createOrReplaceTempView("SP_TEST_KAYNAK")
+        sonuc = spark.sql(sorgu).toPandas()
+    else:
+        con = _sqlite_baglanti()
+        tablo.to_sql("SP_TEST_KAYNAK", con, index=False)
+        sonuc = pd.read_sql_query(sorgu, con)
+        con.close()
+    sonuc["SATIR_NO_TEST"] = pd.to_numeric(sonuc["SATIR_NO_TEST"]).astype("int64")
+    return sonuc.sort_values("SATIR_NO_TEST").reset_index(drop=True)
+
+
+def _sp_test_tablosu(veri, kolonlar, sayisal):
+    """Test girdisi: sayısal kolonlar float64 (boş = NaN), diğerleri metin (boş = None)."""
+    t = {}
+    for c in kolonlar:
+        if c not in veri.columns:
+            t[c] = pd.Series(np.nan, index=veri.index, dtype="float64")
+        elif c in sayisal or (pd.api.types.is_numeric_dtype(veri[c].dtype)
+                              and not pd.api.types.is_bool_dtype(veri[c].dtype)):
+            t[c] = pd.to_numeric(veri[c], errors="coerce").astype("float64")
+        else:
+            s = veri[c]
+            t[c] = s.astype(object).where(s.notna(), None).map(lambda x: None if x is None else str(x))
+    return pd.DataFrame(t, index=veri.index)
+
+
+def _sp_karsilastir(a, b, rtol):
+    """İki seri (aynı sıra) → farklı satır sayısı. Boşluk boşlukla, sayı sayıyla, metin metinle."""
+    if a.dtype == object or str(a.dtype) in ("string", "category") or b.dtype == object:
+        x = a.astype("string").fillna("<BOS>").to_numpy()
+        y = b.astype("string").fillna("<BOS>").to_numpy()
+        return int((x != y).sum())
+    x = pd.to_numeric(a, errors="coerce").to_numpy("float64")
+    y = pd.to_numeric(b, errors="coerce").to_numpy("float64")
+    nx, ny = np.isnan(x), np.isnan(y)
+    ok = ~nx & ~ny
+    return int((nx != ny).sum() + (~np.isclose(x[ok], y[ok], rtol=rtol, atol=1e-9)).sum())
+
+
+# ==================================================================
+# 5) ÇALIŞTIRMA
+# ==================================================================
+_sp_veri = globals().get(SP_VERI)
+if _sp_veri is None:
+    _sp_veri = globals().get("df")
+_sp_havuz = list(SP_HAVUZ) if SP_HAVUZ else list(globals().get("_HAVUZ_LISTESI") or globals().get("MODEL_ADAY_HAVUZU")
+                                                   or [])
+_sp_havuz = list(dict.fromkeys(str(a).strip() for a in _sp_havuz if str(a).strip()))
+if not _sp_havuz:
+    raise RuntimeError("Havuz listesi yok: 1.3'ü çalıştırın ya da SP_HAVUZ'a liste verin.")
+_sp_tablo_kol, _sp_sayisal, _sp_sema_kaynak = _sp_sema(_sp_veri)
+_sp_log(f"Havuz: {len(_sp_havuz)} ad | tablo: {len(_sp_tablo_kol)} kolon ({_sp_sema_kaynak})")
+
+# ---- model paketleri ----
+_sp_klasor_listesi = _sp_klasorler()
+_sp_paketler = {}
+for _kl in _sp_klasor_listesi:
+    for _kod, _ad in _SP_RENKLER:
+        _p = _sp_paket(_kl, _kod, _ad)
+        if _p is not None:
+            _sp_paketler[(_kl, _kod)] = (_ad, _p)
+_sp_log(f"{len(_sp_klasor_listesi)} model klasörü, {len(_sp_paketler)} renk modeli paketi okundu")
+_sp_dsn_kl = SP_DSN_KLASOR or (_sp_klasor_listesi[0] if _sp_klasor_listesi else None)
+if SP_DSN_KLASOR and SP_DSN_KLASOR not in _sp_klasor_listesi:
+    raise RuntimeError(f"SP_DSN_KLASOR = {SP_DSN_KLASOR!r} bulunamadı. Klasörler: {_sp_klasor_listesi}")
+_sp_dsn_h = {kod: ((p.get("desen_kodlama") or {}).get("haritalar") or {})
+             for (kl, kod), (ad, p) in _sp_paketler.items() if kl == _sp_dsn_kl}
+
+# ---- DSN: klasörler arası fark (havuzdaki DSN değişkenleri için) ----
+_sp_dsn_havuz = [f for f in _sp_havuz if re.fullmatch(r"DSN_(.+)_(KOT_ORAN|PAY)", f)]
+if _sp_dsn_havuz:
+    _sp_log(f"DSN değerleri: {_sp_dsn_kl} paketlerinden ({len(_sp_dsn_havuz)} DSN değişkeni havuzda)")
+    for _f in _sp_dsn_havuz:
+        _m = re.fullmatch(r"DSN_(.+)_(KOT_ORAN|PAY)", _f)
+        _desen, _alan = _m.group(1), ("oran" if _m.group(2) == "KOT_ORAN" else "pay")
+        _en, _nerede = 0.0, ""
+        for (_kl, _kod), (_ad, _p) in _sp_paketler.items():
+            if _kl == _sp_dsn_kl:
+                continue
+            _h1 = (_sp_dsn_h.get(_kod) or {}).get(_desen)
+            _h2 = (((_p.get("desen_kodlama") or {}).get("haritalar")) or {}).get(_desen)
+            if not _h1 or not _h2:
+                continue
+            _d1 = _h1["nadir_oran"] if _alan == "oran" else 0.0
+            _d2 = _h2["nadir_oran"] if _alan == "oran" else 0.0
+            for _k in set(_h1[_alan]) | set(_h2[_alan]):
+                _fark = abs(float(_h1[_alan].get(_k, _d1)) - float(_h2[_alan].get(_k, _d2)))
+                if _fark > _en:
+                    _en, _nerede = _fark, f"{_kl}, renk {_kod}, desen {_k}"
+        _sp_log(f"   {_f}: diğer klasörlerle en büyük fark {_en:.6f}" + (f" ({_nerede})" if _nerede else ""))
+
+# ---- FE'nin gördüğü ham kolonlar: eğitimdeki paketlerden (yoksa RAW_FEATURES - LEAK_COLS) ----
+if _sp_paketler:
+    _sp_ham_say = {}
+    for _ad, _p in _sp_paketler.values():
+        _t = tuple(sorted(_p["required_raw_features"]))
+        _sp_ham_say[_t] = _sp_ham_say.get(_t, 0) + 1
+    _sp_ham = list(max(_sp_ham_say, key=_sp_ham_say.get))
+    if len(_sp_ham_say) > 1:
+        _sp_log(f"⚠ Renk modelleri {len(_sp_ham_say)} farklı ham kolon setiyle eğitilmiş; en çok kullanılan set "
+                f"({_sp_ham_say[tuple(_sp_ham)]} model) alındı")
+    _sp_uretilen = list(dict.fromkeys(c for _ad, _p in _sp_paketler.values() for c in _p.get("engineered_features", [])))
 else:
-    baglanti = "filesystem_managed"
-print("Kullanılan bağlantı:", baglanti)
+    _siz = set(globals().get("LEAK_COLS", [])) | {"TARGET", "MBB_NO", "DONEM", "TARIH"}
+    _sp_ham = [c for c in dict.fromkeys(globals().get("RAW_FEATURES", _sp_tablo_kol)) if c in _sp_tablo_kol
+               and c not in _siz]
+    _sp_uretilen = []
+    _sp_log("⚠ Model paketi yok: ham kolonlar RAW_FEATURES - LEAK_COLS'tan alındı")
+_sp_ham_yok = [c for c in _sp_ham if c not in _sp_tablo_kol]
+if _sp_ham_yok:
+    _sp_log(f"⚠ Eğitimde FE'ye giren {len(_sp_ham_yok)} ham kolon tabloda yok (SQL'de boş sayılacak, değerler "
+            f"eğitimden farklı olabilir): {_sp_ham_yok[:15]}")
+    _sp_ham = [c for c in _sp_ham if c in _sp_tablo_kol]
 
-# Klasörü oluştur
-folder = project.create_managed_folder(KLASOR_ADI, connection_name=baglanti)
+# ---- havuz değişkenleri: tabloda olan / üretilen / kuralı olmayan ----
+_sp_G = FeSqlCanli(_sp_ham, COLOR_MAP, _fe_ayarlar(), uretilen=_sp_uretilen, dsn_harita=_sp_dsn_h)
+_sp_tabloda = [f for f in _sp_havuz if f in _sp_tablo_kol]
+_sp_uret, _sp_kuralsiz = [], {}
+for _f in _sp_havuz:
+    if _f in _sp_tablo_kol:
+        continue
+    try:
+        _o = _sp_G.uret(_f)
+        if _o["tur"] == "ham":
+            _sp_kuralsiz[_f] = "ham kolon ama tabloda yok"
+        else:
+            _sp_uret.append(_f)
+    except Exception as e:
+        _sp_kuralsiz[_f] = f"{type(e).__name__}: {str(e)[:120]}"
+_sp_sorgu_metni, _sp_ham_kul, _sp_kopya = _sp_sorgu(_sp_G, _sp_uret, SP_KAYNAK_TABLO, _sp_tablo_kol, _sp_sayisal,
+                                                    "spark", SP_WHERE)
+_sp_cakisan = sorted(({a for a, o in _sp_G.oge.items() if o["tur"] == "ara"} | set(_sp_kopya.values()))
+                     & set(_sp_tablo_kol))
+if _sp_cakisan:
+    raise RuntimeError(f"Ara kolon adları tabloda zaten var: {_sp_cakisan[:10]}")
+_sp_n_dsn = sum(_sp_G.oge[f]["aile"] == "DSN" for f in _sp_uret)
+_sp_log(f"Havuz {len(_sp_havuz)}: tabloda zaten olan {len(_sp_tabloda)}, SQL ile üretilen {len(_sp_uret)} "
+        f"({_sp_n_dsn} DSN), kuralı olmayan {len(_sp_kuralsiz)} | hesapta kullanılan ham kolon {len(_sp_ham_kul)} | "
+        f"ara kolon {sum(o['tur'] == 'ara' for a, o in _sp_G.oge.items() if a in _sp_sorgu_metni)} | "
+        f"{len(_sp_sorgu_metni):,} karakter")
+if _sp_kuralsiz:
+    _sp_log(f"⚠ SQL'de OLMAYAN havuz değişkenleri: " + "; ".join(f"{k} ({v})" for k, v in _sp_kuralsiz.items()))
 
-# Klasörü TARGET_FEATURE_DISCOVERY zone'una taşı
-zone = project.get_flow().get_zone(ZONE_ID)
-zone.add_item(folder)
+# ---- test ----
+_sp_motor = None
+if SP_TEST:
+    if _sp_veri is None:
+        _sp_log("⚠ Test atlandı: ham veri (df_raw / df) bellekte yok")
+    elif SP_TEST_MOTOR.upper() == "SQLITE":
+        _sp_motor = "sqlite"
+    else:
+        _sp_motor = "spark" if _sp_spark_oturumu() is not None else ("sqlite" if SP_TEST_MOTOR.upper() == "OTOMATIK"
+                                                                     else None)
+        if _sp_motor is None:
+            raise RuntimeError("SP_TEST_MOTOR = 'SPARK' ama Spark oturumu açılamadı.")
+SP_DEGISKEN_TEST, SP_SKOR_TEST = {}, []
+_sp_test_metin = "test edilmedi"
+if _sp_motor and _sp_uret:
+    _sp_log(f"Test motoru: {_sp_motor}" + ("" if _sp_motor == "spark" else
+                                           " (Spark'a özgü yazım, yani ` tırnak ve DOUBLE kopyalar, bu testte denenmez)"))
+    _kk = (_sp_veri["KK_URUN_FLG"].astype(str) == "KK") if "KK_URUN_FLG" in _sp_veri.columns \
+        else pd.Series(True, index=_sp_veri.index)
+    _renk_v = pd.to_numeric(_sp_veri["RENK"], errors="coerce")
+    _parca = []
+    for _kod, _ad in _SP_RENKLER:
+        _m = _sp_veri.loc[_kk & (_renk_v == _kod)]
+        if len(_m):
+            _parca.append(_m.sample(n=min(SP_TEST_N, len(_m)), random_state=42))
+    _ornek = pd.concat(_parca)
+    _ornek = _ornek.loc[~_ornek.index.duplicated()]
+    # Test tablosu: hesapta kullanılan ham kolonlar + skor testi için modellerin ham feature'ları
+    _model_ham = [c for _ad, _p in _sp_paketler.values() for c in _p["features"] if c in _sp_tablo_kol]
+    _tkol = [c for c in dict.fromkeys(["RENK"] + _sp_ham_kul + _model_ham) if c in _ornek.columns]
+    _say_t = _sp_sayisal | {c for c in _tkol if pd.api.types.is_numeric_dtype(_ornek[c].dtype)
+                            and not pd.api.types.is_bool_dtype(_ornek[c].dtype)}
+    _ttablo = _sp_test_tablosu(_ornek, _tkol, _say_t)
+    _ttablo.insert(0, "SATIR_NO_TEST", np.arange(len(_ttablo), dtype="float64"))
+    _tsorgu, _, _ = _sp_sorgu(_sp_G, _sp_uret, "SP_TEST_KAYNAK", list(_ttablo.columns), _say_t, _sp_motor)
+    _t0 = time.time()
+    _S = _sp_sql_calistir(_sp_motor, _tsorgu, _ttablo.reset_index(drop=True))
+    _S.index = _ornek.index[_S["SATIR_NO_TEST"].to_numpy()]
+    _sp_log(f"   SQL {len(_S):,} satırda çalıştı ({time.time() - _t0:.0f} sn)")
 
-print("Klasör oluşturuldu ve zone'a eklendi:", KLASOR_ADI)
+    # a) Değişken: Python FE (+ desen) ile
+    _X = _ornek[[c for c in _sp_ham if c in _ornek.columns]]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _eng, _ = feature_engineering(_X.copy())
+    _fr = _X.copy()
+    for _c in _X.columns:
+        if _c in _eng.columns and not _eng[_c].equals(_X[_c]):
+            _fr[_c] = _eng[_c]
+    _fr = pd.concat([_fr, _eng[[c for c in _eng.columns if c not in _fr.columns]]], axis=1)
+    if _sp_n_dsn:
+        _anah = _sp_desen_anahtarlari(_fr)
+        _renk_o = pd.to_numeric(_ornek["RENK"], errors="coerce")
+        _ek = {}
+        for _f in _sp_uret:
+            if _sp_G.oge[_f]["aile"] != "DSN":
+                continue
+            _m = re.fullmatch(r"DSN_(.+)_(KOT_ORAN|PAY)", _f)
+            _desen, _alan = _m.group(1), ("oran" if _m.group(2) == "KOT_ORAN" else "pay")
+            _v = pd.Series(np.nan, index=_ornek.index)
+            for _kod, _h in _sp_dsn_h.items():
+                _hd = _h.get(_desen)
+                if not _hd:
+                    continue
+                _ms = (_renk_o == _kod).to_numpy()
+                _dolgu = _hd["nadir_oran"] if _alan == "oran" else 0.0
+                _v[_ms] = _anah[_desen][_ms].map(_hd[_alan]).fillna(_dolgu).astype("float64").to_numpy()
+            _ek[_f] = _v
+        _fr = pd.concat([_fr.drop(columns=[c for c in _ek if c in _fr.columns]), pd.DataFrame(_ek)], axis=1)
+    for _f in _sp_uret:
+        if _f not in _fr.columns:
+            SP_DEGISKEN_TEST[_f] = "Python FE çıktısında yok"
+            continue
+        _d = _sp_karsilastir(_fr[_f], _S.loc[_fr.index, _f], SP_FEATURE_RTOL)
+        SP_DEGISKEN_TEST[_f] = "AYNI" if _d == 0 else f"FARKLI ({_d:,} / {len(_fr):,} satır)"
+    _farkli_deg = {k: v for k, v in SP_DEGISKEN_TEST.items() if v != "AYNI"}
+    _sp_log(f"   a) Değişken: {len(SP_DEGISKEN_TEST) - len(_farkli_deg)} / {len(SP_DEGISKEN_TEST)} AYNI"
+            + (f" | farklı: " + "; ".join(f"{k} {v}" for k, v in list(_farkli_deg.items())[:15]) if _farkli_deg else ""))
+
+    # b) Skor: havuz değişkenleriyle kurulmuş renk modelleri
+    _S_kol = set(_S.columns)
+    _renk_o = pd.to_numeric(_ornek["RENK"], errors="coerce")
+    for (_kl, _kod), (_ad, _p) in _sp_paketler.items():
+        _feats = list(_p["features"])
+        _ds_k = set(((_p.get("desen_kodlama") or {}).get("kolonlar") or {}))
+        _yok = [c for c in _feats if c not in _S_kol]
+        _kayit = {"klasor": _kl, "renk": f"{_kod}-{_ad}", "feature": len(_feats)}
+        if _yok:
+            SP_SKOR_TEST.append({**_kayit, "sonuc": f"atlandı: {len(_yok)} feature havuz çıktısında yok ({_yok[:3]})"})
+            continue
+        if _kl != _sp_dsn_kl and any(c in _ds_k for c in _feats):
+            SP_SKOR_TEST.append({**_kayit, "sonuc": "atlandı: DSN kullanıyor, desen değerleri başka klasörden"})
+            continue
+        _idx = _ornek.index[(_renk_o == _kod).to_numpy()]
+        if not len(_idx):
+            continue
+        try:
+            _Fpy = _sp_model_girdisi(_sp_python(_ornek.loc[_idx], _p), _p)
+            _Fsq = _sp_model_girdisi(_S.loc[_idx, _feats], _p)
+            _fk = [c for c in _feats if _sp_karsilastir(_Fpy[c], _Fsq[c], SP_FEATURE_RTOL)]
+            _df = np.abs(_p["model"].predict_proba(_Fpy)[:, 1] - _p["model"].predict_proba(_Fsq)[:, 1])
+            _mx, _n_f = float(_df.max()), int((_df > SP_SKOR_TOL).sum())
+            _s = ("AYNI" if not _fk and _mx <= SP_SKOR_TOL else
+                  "KÜÇÜK FARK" if not _fk and _mx <= SP_SKOR_KUCUK_TOL else "FARKLI")
+            SP_SKOR_TEST.append({**_kayit, "musteri": len(_idx), "sonuc": _s, "skor_farki_max": _mx,
+                                 "skoru_farkli_musteri": _n_f, "farkli_feature": ", ".join(_fk[:10])})
+        except Exception as e:
+            SP_SKOR_TEST.append({**_kayit, "sonuc": f"TEST ÇALIŞMADI ({type(e).__name__}: {str(e)[:150]})"})
+    SP_SKOR_TEST = pd.DataFrame(SP_SKOR_TEST)
+    _sk = SP_SKOR_TEST[SP_SKOR_TEST["sonuc"].isin(["AYNI", "KÜÇÜK FARK", "FARKLI"])] if len(SP_SKOR_TEST) else SP_SKOR_TEST
+    _say = _sk["sonuc"].value_counts().to_dict() if len(_sk) else {}
+    _skor_ozet = (", ".join(f"{k} {v}" for k, v in _say.items()) if _say else
+                  "skorlanabilen model yok (modeller havuz çıktısında olmayan feature kullanıyor; pipeline bu havuzla "
+                  "yeniden koşunca skorlanır)")
+    _sp_log(f"   b) Skor: {len(_sk)} model skorlandı | {_skor_ozet}"
+            + (f" | atlanan {len(SP_SKOR_TEST) - len(_sk)}" if len(SP_SKOR_TEST) > len(_sk) else "")
+            + (f" | en büyük skor farkı {_sk['skor_farki_max'].max():.2e}" if len(_sk) else ""))
+    _durum = ("FARKLI" if _farkli_deg or _say.get("FARKLI") else "KÜÇÜK FARK" if _say.get("KÜÇÜK FARK") else "AYNI")
+    _sp_test_metin = (f"{_durum} ({_sp_motor}, {len(_ornek):,} müşteri; değişken {len(SP_DEGISKEN_TEST) - len(_farkli_deg)}"
+                      f"/{len(SP_DEGISKEN_TEST)} aynı; skor: " + (", ".join(f"{k} {v}" for k, v in _say.items())
+                                                                 or "skorlanabilen model yok") + ")")
+    if len(_sk) and _say.get("KÜÇÜK FARK"):
+        _sp_log("   KÜÇÜK FARK: değişkenler aynı (göreli 2e-6 içinde); birkaç müşteride skor çok az farklı. Neden ondalık "
+                "hesap sırası (Python'da 1e-18 çıkan değer SQL'de tam 0) ve modelin tam o noktada bölünmesi.")
+
+# ---- dosya ----
+_bas = [
+    "-- RENK_GOC_MODEL: havuz değişkenleri (Spark SQL). Python, CSV ya da yardımcı tablo gerekmez.",
+    f"-- Üretim: {time.strftime('%Y-%m-%d %H:%M')} | Kaynak: {SP_KAYNAK_TABLO} (müşteri-dönem başına bir satır; "
+    "12 aylık geçmiş kolonları hazır)" + (f" | Filtre: {SP_WHERE}" if SP_WHERE else ""),
+    f"-- Çıktı: tablonun {len(_sp_tablo_kol)} kolonu (değişmeden) + {len(_sp_uret)} üretilen havuz değişkeni. "
+    f"Havuzdaki {len(_sp_tabloda)} ham kolon tabloda zaten var, tekrar yazılmaz.",
+    (f"-- DSN_* değerleri {_sp_dsn_kl} model paketlerinden sorguya gömülüdür; satırın RENK değeri rengi seçer."
+     if _sp_n_dsn else "-- DSN_* değişkeni yok."),
+    f"-- Hesapta kullanılan sayısal ham kolonların DOUBLE kopyası alınır (ad{_SP_EK}); NaN boş sayılır. "
+    "Bu kopyalar çıktıya girmez.",
+    f"-- Test: {_sp_test_metin}",
+    "-- Üretilen değişkenler: " + ", ".join(_sp_uret),
+]
+if _sp_kuralsiz:
+    _bas.append(f"-- UYARI: SQL'de OLMAYAN {len(_sp_kuralsiz)} havuz değişkeni: " + ", ".join(_sp_kuralsiz))
+mf.upload_stream(SP_CIKTI_DOSYASI, BytesIO(("\n".join(_bas) + "\n" + _sql_satirla(_sp_sorgu_metni, SP_SATIR_GENISLIK)
+                                            + "\n").encode("utf-8")))
+_sp_log(f"{'✓' if _sp_test_metin.startswith('AYNI') else '⚠'} {MAIN_FOLDER}{SP_CIKTI_DOSYASI} yazıldı | "
+        f"test: {_sp_test_metin}")
+if isinstance(SP_SKOR_TEST, pd.DataFrame) and len(SP_SKOR_TEST):
+    _g = SP_SKOR_TEST.reindex(columns=["klasor", "renk", "feature", "musteri", "sonuc", "skor_farki_max",
+                                       "skoru_farkli_musteri", "farkli_feature"])
+    try:
+        display(_g)
+    except NameError:
+        print(_g.to_string())
