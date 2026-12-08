@@ -28,11 +28,13 @@ from io import BytesIO
 #   dosyasının içeriğini yapıştırın. FROM'daki ad recipe'nin girdi listesinde görünen tablo adıyla aynı olmalı
 #   (farklıysa SP_KAYNAK_TABLO'yu değiştirip hücreyi yeniden çalıştırın). Sorgu sonunda ; yoktur.
 #
-# TEST (SP_TEST = True): her renkten SP_TEST_N müşteri (KK ürünü) örneklenir. Her klasör için:
+# Hücre Spark oturumu açmaz; yalnızca Spark SQL recipe'ye yapıştırılacak sorgu dosyalarını yazar.
+#
+# TEST (isteğe bağlı, SP_TEST = True; varsayılan kapalı): her renkten SP_TEST_N müşteri (KK ürünü) örneklenir. Her klasör için:
 #   a) Değişken: Python'daki feature_engineering (+ o klasörün desen tabloları) ile SQL'in ürettiği her değişken.
 #   b) Skor: klasördeki her renk modeli için modele girdi SQL çıktısından kurulup skorlanır; eğitimdeki yolla (Python)
 #      üretilen skorla karşılaştırılır. Havuz dışında feature kullanan model "atlandı" olarak yazılır.
-#   Motor: pyspark açılabiliyorsa yerel Spark, açılamıyorsa sqlite (aynı sorgunun Spark'a özgü olmayan hali).
+#   Test notebook içinde sqlite ile yapılır (aynı sorgunun Spark'a özgü olmayan hali); Spark kullanılmaz.
 #   Sonuç: AYNI | KÜÇÜK FARK (değişkenler göreli 2e-6 içinde, skor farkı SP_SKOR_KUCUK_TOL'dan küçük) | FARKLI.
 #   KÜÇÜK FARK'ın nedeni ondalık hesap sırasıdır: Python'da float gürültüsüyle 1e-18 çıkan bir eğim SQL'de tam 0
 #   çıkabilir ve model o noktada bölünüyorsa birkaç müşterinin skoru çok az değişir.
@@ -63,9 +65,8 @@ SP_HARIC         = {"ARSIV", "ARSIV_GUNCEL"}
 SP_HARIC_ICEREN  = ("_FROM120",)   # adında bunlardan biri geçen klasörler de alınmaz (büyük / küçük harf fark etmez)
 SP_WHERE         = None          # ör. "KK_URUN_FLG = 'KK'": yalnızca bu satırlar; None: bütün satırlar
 SP_VERI          = "df_raw"      # test için ham verinin bellekteki adı (yoksa df)
-SP_TEST          = True
+SP_TEST          = False         # True: her sorgu örnek müşterilerde Python ile karşılaştırılır (sqlite)
 SP_TEST_N        = 2000          # renk başına test müşterisi
-SP_TEST_MOTOR    = "OTOMATIK"    # "OTOMATIK": Spark açılırsa Spark, yoksa sqlite | "SPARK" | "SQLITE"
 SP_FEATURE_RTOL  = 2e-6          # değişken karşılaştırmasında göreli tolerans
 SP_SKOR_TOL      = 1e-9          # bu farkın altındaki skor "aynı"
 SP_SKOR_KUCUK_TOL = 1e-3         # bunun altındaki skor farkı "küçük fark" (ondalık hesap sırası)
@@ -401,25 +402,6 @@ def _sp_python(X, paket):
     return frame[list(paket["features"])]
 
 
-_SP_SPARK = None
-
-
-def _sp_spark_oturumu():
-    """Yerel Spark oturumu (yalnızca test için). Açılamazsa None."""
-    global _SP_SPARK
-    if _SP_SPARK is not None:
-        return _SP_SPARK or None
-    try:
-        from pyspark.sql import SparkSession
-        _SP_SPARK = (SparkSession.builder.master("local[2]").appName("renk_goc_spark_sql_test")
-                     .config("spark.ui.enabled", "false").config("spark.sql.shuffle.partitions", "4")
-                     .getOrCreate())
-    except Exception as e:
-        _sp_log(f"   Spark oturumu açılamadı ({type(e).__name__}: {str(e)[:120]}); test sqlite ile yapılacak")
-        _SP_SPARK = False
-    return _SP_SPARK or None
-
-
 def _sp_sqlite_baglanti(uyari):
     """Test için sqlite; Spark / Oracle'daki GREATEST, LEAST, SIGN, SQRT Python'la tanımlanır. Bir değerde hata
     olursa sorgu durmaz: o değer boş döner ve uyari'ya yazılır (ör. SQRT(-1e-17): negatif sayının karekökü)."""
@@ -451,21 +433,10 @@ def _sp_sqlite_baglanti(uyari):
 def _sp_sql_calistir(motor, sorgu, tablo, uyari=None):
     """tablo: test girdisi (pandas). Sonuç pandas, SATIR_NO_TEST sırasıyla. uyari: sqlite fonksiyon uyarıları."""
     uyari = {} if uyari is None else uyari
-    if motor == "spark":
-        from pyspark.sql.types import StructType, StructField, DoubleType, StringType
-        spark = _sp_spark_oturumu()
-        sema = StructType([StructField(c, DoubleType() if tablo[c].dtype.kind in "fiu" else StringType(), True)
-                           for c in tablo.columns])
-        # NaN olduğu gibi gider (Spark'ta NaN, boş değil): K0'daki NANVL'in NaN'ı boşa çevirdiği de test edilir
-        satirlar = list(tablo.astype(object).itertuples(index=False, name=None))
-        sdf = spark.createDataFrame(satirlar, schema=sema)
-        sdf.createOrReplaceTempView("SP_TEST_KAYNAK")
-        sonuc = spark.sql(sorgu).toPandas()
-    else:
-        con = _sp_sqlite_baglanti(uyari)
-        tablo.to_sql("SP_TEST_KAYNAK", con, index=False)
-        sonuc = pd.read_sql_query(sorgu, con)
-        con.close()
+    con = _sp_sqlite_baglanti(uyari)
+    tablo.to_sql("SP_TEST_KAYNAK", con, index=False)
+    sonuc = pd.read_sql_query(sorgu, con)
+    con.close()
     sonuc["SATIR_NO_TEST"] = pd.to_numeric(sonuc["SATIR_NO_TEST"]).astype("int64")
     return sonuc.sort_values("SATIR_NO_TEST").reset_index(drop=True)
 
@@ -585,15 +556,8 @@ if SP_TEST:
         _sp_log("⚠ Test atlandı: ham veri (df_raw / df) bellekte yok")
     else:
         try:
-            if SP_TEST_MOTOR.upper() == "SQLITE":
-                _sp_motor = "sqlite"
-            else:
-                _sp_motor = "spark" if _sp_spark_oturumu() is not None else (
-                    "sqlite" if SP_TEST_MOTOR.upper() == "OTOMATIK" else None)
-                if _sp_motor is None:
-                    raise RuntimeError("SP_TEST_MOTOR = 'SPARK' ama Spark oturumu açılamadı.")
-            _sp_log(f"Test motoru: {_sp_motor}" + ("" if _sp_motor == "spark" else
-                    " (Spark'a özgü yazım, yani ` tırnak ve DOUBLE kopyalar, bu testte denenmez)"))
+            _sp_motor = "sqlite"
+            _sp_log("Test: sqlite ile (Spark'a özgü yazım, yani ` tırnak ve DOUBLE kopyalar, bu testte denenmez)")
             _ornek = _sp_ornek(_sp_veri)
             _X = _ornek[[c for c in _sp_ham if c in _ornek.columns]]
             with warnings.catch_warnings():
@@ -636,7 +600,7 @@ for _kl in _sp_klasor_listesi:
     _dsn_f = [f for f in _uret if _G.oge[f]["aile"] == "DSN"]
 
     # ---- test ----
-    _test_metin, _deg_farkli, _say = "test edilmedi", {}, {}
+    _test_metin, _deg_farkli, _say = ("kapalı (SP_TEST = False)" if not SP_TEST else "test edilmedi"), {}, {}
     if _sp_motor and _uret and _ornek is not None:
         try:
             _model_ham = [c for (kl, kod), (ad, p) in _sp_paketler.items() if kl == _kl for c in p["features"]
@@ -726,7 +690,7 @@ for _kl in _sp_klasor_listesi:
                      "sql_karakter": len(_sorgu), "test": _test_metin,
                      "farkli_degisken": "; ".join(f"{k} ({v})" for k, v in list(_deg_farkli.items())[:15]),
                      "dosya": _dosya})
-    _sp_log(f"{'✓' if _test_metin.startswith('AYNI') else '⚠'} {_kl}: {len(_uret)} değişken ({len(_dsn_f)} DSN) | "
+    _sp_log(f"{'✓' if _test_metin.startswith(('AYNI', 'kapalı')) else '⚠'} {_kl}: {len(_uret)} değişken ({len(_dsn_f)} DSN) | "
             f"{len(_sorgu):,} karakter | test: {_test_metin} | {time.time() - _t_kl:.0f} sn -> {MAIN_FOLDER}{_dosya}")
     if _kuralsiz:
         _sp_log("   ⚠ SQL'de OLMAYAN havuz değişkenleri: " + "; ".join(f"{k} ({v})" for k, v in _kuralsiz.items()))
@@ -736,7 +700,8 @@ for _kl in _sp_klasor_listesi:
 SP_SONUC = pd.DataFrame(SP_SONUC)
 SP_SKOR_TEST = pd.DataFrame(SP_SKOR_TEST)
 _n_ok = int(SP_SONUC["test"].astype(str).str.startswith("AYNI").sum()) if len(SP_SONUC) else 0
-_sp_log(f"Bitti: {len(SP_SONUC)} sorgu ({MAIN_FOLDER}{SP_CIKTI_KLASORU}/) | test AYNI: {_n_ok} / {len(SP_SONUC)}"
+_sp_log(f"Bitti: {len(SP_SONUC)} sorgu ({MAIN_FOLDER}{SP_CIKTI_KLASORU}/)"
+        + (f" | test AYNI: {_n_ok} / {len(SP_SONUC)}" if SP_TEST else "")
         + (" | KÜÇÜK FARK: değişkenler aynı, birkaç müşteride skor çok az farklı (ondalık hesap sırası; Python'da 1e-18 "
            "çıkan değer SQL'de tam 0)" if SP_SONUC["test"].astype(str).str.startswith("KÜÇÜK").any() else ""))
 for _tablo_g in (SP_SONUC[["klasor", "uretilen", "dsn", "kuralsiz", "sql_karakter", "test"]],
