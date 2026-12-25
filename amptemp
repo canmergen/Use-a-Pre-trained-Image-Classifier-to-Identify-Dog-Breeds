@@ -20,8 +20,12 @@ import dataiku
 #
 # BU HÜCREDEN ÖNCE: veri (df; modellerin eğitildiği haliyle) ve feature engineering hücresi (feature_engineering,
 #   COLOR_MAP). Başka hücreye gerek yok.
-# SÜRE: örnek okunurken tablo baştan sona taranır (birkaç dakika), ardından örnekte feature engineering çalışır
-#   (10.000 müşteri yaklaşık 45 saniye). Satır kontrolü tabloyu iki kolonla bir kez daha okur.
+# SÜRE: örnek veritabanında seçilir (KD_ORNEK_YONTEMI = "sql"), yalnızca örnek satırlar notebook'a gelir; ardından
+#   örnekte feature engineering çalışır (10.000 müşteri yaklaşık 45 saniye). Satır kontrolü (2. adım) tabloyu iki
+#   kolonla baştan sona okur ve en uzun süren adımdır (7,7 milyon satırda yaklaşık 18 dakika); bir kez geçtiyse
+#   KD_SATIR_KONTROLU = False ile atlanabilir.
+# NOT: Hücre çalışırken tablo yeniden üretilirse, temizlenirse ya da veritabanında taşınırsa / silinirse okuma
+#   ORA-08103 ile kesilir. Kontrolü tablo üretildikten hemen sonra, üzerinde başka iş çalışmıyorken çalıştırın.
 # ==================================================================
 # AYARLAR
 # ==================================================================
@@ -32,9 +36,12 @@ KD_HARIC        = {"ARSIV", "ARSIV_GUNCEL"}
 KD_HARIC_ICEREN = ("_FROM120",)
 KD_FILTRE       = {"DONEM": 202504, "KK_URUN_FLG": "KK"}   # tablo üretilirken K0'a yazılan filtre; None: filtre yok
 KD_PY_VERI      = "df"             # Python referansı: modellerin eğitildiği veri
-KD_ORNEK_ORANI  = 0.02             # tablodan rastgele okunan pay (1.0: bütün satırlar)
+KD_ORNEK_YONTEMI = "sql"           # "sql"     : örnek veritabanında rastgele seçilir (Oracle SAMPLE); hızlı
+                                   # "bas"     : tablonun ilk KD_ORNEK_EN_COK satırı; hızlı ama rastgele değil
+                                   # "rastgele": Dataiku tabloyu baştan sona okuyup örnekler; büyük tabloda çok yavaş
+KD_ORNEK_ORANI  = 0.02             # yalnızca "rastgele" yönteminde: okunan pay (1.0: bütün satırlar)
 KD_ORNEK_EN_COK = 60_000           # değer / skor kontrolünde kullanılacak en çok satır
-KD_SATIR_KONTROLU = True           # 2. adım; uzun sürerse False
+KD_SATIR_KONTROLU = True           # 2. adım (yavaş); daha önce geçtiyse False
 KD_RTOL         = 2e-6             # değer karşılaştırmasında göreli tolerans
 KD_SKOR_TOL     = 1e-9             # bu farkın altındaki skor "aynı"
 
@@ -133,6 +140,57 @@ def _kd_fark(py, tablo, kategorik):
     return int(kotu.sum()), (float(rel.max()) if rel.size else 0.0), orn
 
 
+def _kd_tablo_adi():
+    """Veritabanındaki tam tablo adı ("ŞEMA"."TABLO"); SQL dataset'i değilse None."""
+    try:
+        b = _kd_ds.get_location_info() or {}
+        if b.get("locationInfoType") != "SQL":
+            return None
+        i = b.get("info") or {}
+        if i.get("quotedResolvedTableName"):
+            return i["quotedResolvedTableName"]
+        return ((f'"{i["schema"]}".' if i.get("schema") else "") + f'"{i["table"]}"') if i.get("table") else None
+    except Exception:
+        return None
+
+
+def _kd_ornek_oku(kolonlar):
+    """Tablodan örnek satırlar → (DataFrame, nasıl okunduğu). "sql" olmazsa "bas" yöntemine düşer."""
+    yontem = str(KD_ORNEK_YONTEMI).strip().lower()
+    if yontem == "sql":
+        ad, n, neden = _kd_tablo_adi(), None, ""
+        try:
+            if ad is None:
+                raise RuntimeError("dataset bir SQL tablosu değil ya da tablo adı okunamadı")
+            from dataiku import SQLExecutor2
+            ex = SQLExecutor2(dataset=_kd_ds)
+            n = int(ex.query_to_df(f"SELECT COUNT(*) AS N FROM {ad}").iloc[0, 0])
+            if n > 0:
+                pay = 130.0 * KD_ORNEK_EN_COK / n                    # yüzde; biraz fazlası istenir, sonra kırpılır
+                sql = (f"SELECT {', '.join(chr(34) + c + chr(34) for c in kolonlar)} FROM {ad}"
+                       + (f" SAMPLE ({min(pay, 99.0):.4f})" if pay < 100.0 else ""))
+                return ex.query_to_df(sql), f"veritabanında rastgele seçildi (tabloda {n:,} satır)"
+        except Exception as e:
+            neden = f"{type(e).__name__}: {str(e)[:200]}"
+        if n == 0:
+            raise RuntimeError(f"{KD_TABLO} tablosu şu an BOŞ (0 satır). Tablo temizlenmiş ya da yeniden oluşturulmuş; "
+                               "recipe'yi yeniden çalıştırıp bu hücreyi hemen ardından çalıştırın.")
+        _kd_log(f"   ⚠ Örnek veritabanında seçilemedi ({neden}); tablonun ilk satırları okunuyor")
+        yontem = "bas"
+    ayar = {"chunksize": 200_000, "columns": kolonlar}
+    if yontem == "bas":
+        ayar.update({"sampling": "head", "limit": int(KD_ORNEK_EN_COK)})
+        nasil = "tablonun ilk satırları (rastgele değil)"
+    else:
+        if KD_ORNEK_ORANI < 1.0:
+            ayar.update({"sampling": "random", "ratio": float(KD_ORNEK_ORANI)})
+        nasil = f"Dataiku tabloyu okuyup rastgele %{KD_ORNEK_ORANI * 100:g} aldı"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parcalar = list(_kd_ds.iter_dataframes(**ayar))
+    return (pd.concat(parcalar, ignore_index=True) if parcalar else pd.DataFrame(columns=kolonlar)), nasil
+
+
 def _kd_klasorler():
     haric = {h.upper() for h in KD_HARIC}
     iceren = [str(x).upper() for x in (KD_HARIC_ICEREN or ())]
@@ -216,19 +274,22 @@ if KD_SATIR_KONTROLU:
 # ==================================================================
 _kd_t = time.time()
 _kd_oku = list(dict.fromkeys(["MBB_NO", "DONEM", "RENK"] + [f for f in _kd_feature if f in _kd_kolon_set]))
-_kd_ayar = {"chunksize": 200_000, "columns": _kd_oku}
-if KD_ORNEK_ORANI < 1.0:
-    _kd_ayar.update({"sampling": "random", "ratio": float(KD_ORNEK_ORANI)})
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore")
-    _kd_S = pd.concat(list(_kd_ds.iter_dataframes(**_kd_ayar)), ignore_index=True)
+try:
+    _kd_S, _kd_nasil = _kd_ornek_oku(_kd_oku)
+except Exception as e:
+    if "ORA-08103" in str(e) or "ORA-00942" in str(e):
+        raise RuntimeError(
+            f"{KD_TABLO} okunurken tablo veritabanında değişti ya da artık yok (ORA-08103 / ORA-00942). Tablo okuma "
+            "sırasında yeniden üretilmiş, temizlenmiş, taşınmış ya da silinmiş olabilir. Tabloda satır olduğunu "
+            "kontrol edin (gerekirse recipe'yi yeniden çalıştırın) ve bu hücreyi hemen ardından çalıştırın.") from e
+    raise
 if len(_kd_S) > KD_ORNEK_EN_COK:
     _kd_S = _kd_S.sample(n=KD_ORNEK_EN_COK, random_state=42).reset_index(drop=True)
 if not len(_kd_S):
-    raise RuntimeError(f"{KD_TABLO} tablosundan örnek okunamadı (tablo boş olabilir; KD_ORNEK_ORANI'nı büyütün).")
+    raise RuntimeError(f"{KD_TABLO} tablosundan örnek okunamadı: tablo boş görünüyor. Recipe'yi yeniden çalıştırın.")
 _kd_S["_anahtar"] = _kd_anahtar(_kd_S["MBB_NO"], _kd_S["DONEM"])
 _kd_S = _kd_S[~_kd_S["_anahtar"].duplicated(keep=False) & (_kd_S["_anahtar"] >= 0)].reset_index(drop=True)
-_kd_log(f"Örnek: tablodan {len(_kd_S):,} satır okundu ({time.time() - _kd_t:.0f} sn)")
+_kd_log(f"Örnek: {len(_kd_S):,} satır; {_kd_nasil} ({time.time() - _kd_t:.0f} sn)")
 
 # Python verisinde aynı müşteri-dönemler (yalnızca örnekteki dönemlerde aranır; tekrarlı anahtarlar dışarıda kalır)
 _kd_dn = np.unique(pd.to_numeric(_kd_S["DONEM"], errors="coerce").dropna().to_numpy("float64"))
